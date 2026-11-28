@@ -11,6 +11,8 @@ NET=172.29.81
 KEY=e2e-secret-stream-key
 CAM=e2e-secret-camera-path
 SLATE_AFTER=30
+# The slate's text: two lines, and characters that would mean something to a filtergraph or to drawtext.
+TEXT=$'Camera offline: 100% [e2e], it\'s down;\nback soon'
 TMP=$(mktemp -d)
 T0=$SECONDS
 
@@ -79,7 +81,7 @@ relay() { # NAME YOUTUBE_URL [docker run options]
 }
 sleep 2
 camera_on
-relay relay "rtmps://yt:1936/live2/$KEY" -v $P-state:/state
+relay relay "rtmps://yt:1936/live2/$KEY" -v $P-state:/state -e SLATE_TEXT="$TEXT"
 
 # What YouTube receives: "checksum brightness" of the next keyframe, or nothing within 10 s.
 frame() {
@@ -156,6 +158,18 @@ camera_off
 within 20 "YouTube gets nothing" nothing
 within $((SLATE_AFTER + 30)) "YouTube gets the slate, with the camera's last frame" slate
 since 'slate: starting, with the last frame' || fail "the slate isn't the last frame"
+since 'draw the text' && fail "the slate has no text"
+# The text is in the middle, and the rest is the camera's last picture: the slate against it, PSNR in dB.
+psnr() { # CROP
+	docker exec $P-relay ffmpeg -hide_banner -nostdin -i /state/frame.h264 -i /dev/shm/rtsp2yt/slate.mp4 \
+		-filter_complex "[0:v]crop=$1[a];[1:v]crop=$1[b];[a][b]psnr" -frames:v 1 -f null - 2>&1 |
+		sed -n 's/.*average:\([0-9.]*\).*/\1/p'
+}
+middle=$(psnr iw/4:ih/8:iw*3/8:ih*7/16)
+top=$(psnr iw:ih/4:0:0)
+awk -v m="$middle" -v t="$top" 'BEGIN { exit !(m != "" && t != "" && m < 20 && t > 35) }' ||
+	fail "the slate's middle isn't covered, or the rest isn't the last frame: PSNR $middle dB in the middle, $top dB at the top"
+log "ok: the text is in the middle (PSNR $middle dB), the rest is the last frame ($top dB)"
 
 step "the relay is killed during the outage (no SIGTERM)"
 docker kill -s KILL $P-relay >/dev/null

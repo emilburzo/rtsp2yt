@@ -8,7 +8,7 @@ RUN go vet ./... && go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags='
 
 FROM alpine:3.24
 # Upgrade first: the base image can lag behind Alpine's repo.
-RUN apk upgrade --no-cache && apk add --no-cache ffmpeg tini \
+RUN apk upgrade --no-cache && apk add --no-cache ffmpeg font-opensans tini \
  && adduser -D -H -u 1000 -s /sbin/nologin rtsp2yt \
  && install -d -o rtsp2yt -g rtsp2yt /state
 COPY --from=build /rtsp2yt /usr/local/bin/rtsp2yt
