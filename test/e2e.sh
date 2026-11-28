@@ -37,6 +37,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# An interrupted run can leave things behind that would change this one: a stale outage on the state volume, say.
+docker rm -f $P-relay $P-pub $P-cam $P-yt $P-tls1 $P-tls2 >/dev/null 2>&1 || true
+docker network rm $P >/dev/null 2>&1 || true
+docker volume rm $P-state >/dev/null 2>&1 || true
+
 # A certificate for the fake YouTube, "yt", from a CA only the relay is told about.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=rtsp2yt-e2e-ca -keyout "$TMP/ca.key" -out "$TMP/ca.crt" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj /CN=yt -keyout "$TMP/yt.key" -out "$TMP/yt.csr" 2>/dev/null

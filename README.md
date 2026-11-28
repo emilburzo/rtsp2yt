@@ -1,6 +1,6 @@
 # rtsp2yt
 
-Relays an RTSP camera to YouTube Live around the clock, and keeps the broadcast up while the camera is down: after an hour without the camera (by default), it sends the camera's last picture until the camera comes back, then switches back by itself. One container: ffmpeg and a shell script.
+Relays an RTSP camera to YouTube Live around the clock, and keeps the broadcast up while the camera is down: after an hour without the camera (by default), it sends the camera's last picture until the camera comes back, then switches back by itself. One container: ffmpeg, supervised by a small Go program.
 
 ```sh
 docker run -d --name rtsp2yt --restart unless-stopped \
@@ -20,10 +20,11 @@ So rtsp2yt always sends something: the camera when it can, the camera's last pic
 
 - **Relays without re-encoding.** The camera's video is copied as it is. A silent AAC track goes with it, since YouTube expects audio.
 - **Recovers on its own, from anything.** Every failure either ends ffmpeg (the camera down or refusing, a 404, YouTube refusing, DNS) or hangs it (a connection that goes quiet). ffmpeg is restarted `RESTART_DELAY` after any exit, forever, and killed after `STALL_TIMEOUT` without progress, which turns a hang into an exit. The camera is given up on after `RTSP_TIMEOUT` without data.
+- **Never waits on anything.** One goroutine owns the state, and everything else reaches it as an event: an ffmpeg exit, its progress (read from a pipe), a camera check, a stop signal. A stop is handled at once: the state is saved, then ffmpeg is asked to stop and killed if it hasn't within 5 s.
 - **The slate.** Once the camera has been down for `SLATE_AFTER`, it sends the camera's last picture (a black one if it never had one) until the camera answers again, then switches back. While the slate runs, it checks the camera every `RESTART_DELAY` without publishing. Only one ffmpeg publishes at a time, so YouTube never sees two senders.
-- **Cheap.** The relay is a stream copy. The latest keyframe is kept in memory as it passes, copied rather than decoded, which costs no measurable CPU. The slate is a 10.24 s clip built once per outage, then copy-looped. On a Raspberry Pi 4, with a 720p camera: ~5% of a core for the relay, ~3% for the slate.
+- **Cheap.** The relay is a stream copy. The latest keyframe is kept in memory as it passes, copied rather than decoded, which costs no measurable CPU. The slate is a 10.24 s clip built once per outage, then copy-looped. On a Raspberry Pi 4, with a 720p camera: ~5.5% of a core while relaying, nearly all of it ffmpeg's, and ~3% for the slate.
 - **Few disk writes.** The state volume is written only when the camera drops, `SAVE_AFTER` into the outage (the last picture, and when the camera went down), and when the container stops. A shorter blip writes nothing. That's enough for a restart in the middle of an outage to keep both the picture and the countdown.
-- **Keeps secrets out of the log.** ffmpeg's messages are logged without the URLs, the stream key or the camera's password.
+- **Keeps secrets out of the log.** ffmpeg's messages are logged without the URLs, the stream key or the camera's password, and so is the copy of them kept in `$RUN_DIR/ffmpeg.log`.
 - **Checks the RTMPS server's certificate and hostname.** ffmpeg doesn't by default.
 
 ## Configuration
@@ -60,12 +61,12 @@ One line per change, for example:
 2026-11-28 16:12:11 camera: back after 1h33m
 ```
 
-The same failure over and over (YouTube unreachable for hours, say) is logged once every 10 minutes. `$RUN_DIR/status` holds the current state, and `$RUN_DIR/ffmpeg.log` the running ffmpeg's messages.
+The same failure over and over (YouTube unreachable for hours, say) is logged once every 10 minutes. `$RUN_DIR/status` holds the current state, and `$RUN_DIR/ffmpeg.log` the last ffmpeg run's messages, redacted.
 
 ## Running it
 
 - **Docker:** as above. `/dev/shm` is in memory both in Docker and in Kubernetes.
-- **Kubernetes:** one replica with `strategy: Recreate`, so there are never two publishers. Mount a small volume at `/state`, writable by uid 1000, and use the health check as the liveness probe:
+- **Kubernetes:** one replica with `strategy: Recreate`, so there are never two publishers. Mount a small volume at `/state`, writable by uid 1000 (the image's user is numeric, so `runAsNonRoot` works), and use the health check as the liveness probe:
 
   ```yaml
   livenessProbe:
@@ -78,7 +79,9 @@ The same failure over and over (YouTube unreachable for hours, say) is logged on
 
 ## Tested
 
-[`test/e2e.sh`](test/e2e.sh) runs on every build against a fake camera and a fake YouTube (MediaMTX: RTSP in, and RTMPS out with a CA of its own). Nothing is published unless all of these pass:
+Unit tests run in every image build. They play the state machine through camera and YouTube outages on a fake clock (an hour to the second, a hang, a restart in the middle of an outage, YouTube down for hours, with two publishers at once failing the test), and the process handling against a stand-in ffmpeg (progress, exit codes, a publisher that ignores SIGTERM, a camera check that hangs).
+
+Then [`test/e2e.sh`](test/e2e.sh) runs against a fake camera and a fake YouTube (MediaMTX: RTSP in, and RTMPS out with a CA of its own). Nothing is published unless all of these pass:
 
 - An unknown CA and a wrong hostname are both refused.
 - The camera's stream disappears for longer than `SLATE_AFTER`: the slate starts, with the camera's last picture.
@@ -95,6 +98,11 @@ The same failure over and over (YouTube unreachable for hours, say) is logged on
 
 ## The image
 
-- Alpine Linux 3.24, Alpine's ffmpeg, and tini. For `linux/amd64` and `linux/arm64`. Runs as uid 1000.
+- Alpine Linux 3.24, Alpine's ffmpeg, tini, and one static Go binary built from Go's standard library alone. For `linux/amd64` and `linux/arm64`. Runs as uid 1000.
 - Built and tested on every push to `main`. Tags: the build number (`:12`) and `latest`. Pin a build number.
 - Dependabot proposes new Alpine releases, and their PRs run the same test. To pick up Alpine's fixes without a commit, run the workflow by hand.
+
+## Development
+
+- `go test ./...` needs Go 1.27 and a `/bin/sh` (the stand-in ffmpeg is a shell script).
+- `test/e2e.sh IMAGE` needs Docker, and takes about 7 minutes.
