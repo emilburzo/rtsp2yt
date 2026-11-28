@@ -9,7 +9,18 @@ import (
 	"time"
 )
 
-const defaultRunDir = "/dev/shm/rtsp2yt"
+const (
+	defaultRunDir    = "/dev/shm/rtsp2yt"
+	defaultSlateText = "Camera offline"
+)
+
+// lookup reads the environment: os.LookupEnv, or a test's map.
+type lookup func(string) (string, bool)
+
+func (l lookup) get(name string) string {
+	v, _ := l(name)
+	return v
+}
 
 type config struct {
 	rtspURL      string
@@ -24,15 +35,21 @@ type config struct {
 	runDir       string        // in memory: the latest keyframe, the slate, the status and the heartbeat
 	tlsVerify    bool
 	caFile       string
+	slateText    string // drawn on the slate; "" for none
 }
 
-func loadConfig(getenv func(string) string) (config, error) {
+func loadConfig(env lookup) (config, error) {
+	getenv := env.get
 	c := config{
 		rtspURL:    getenv("RTSP_URL"),
 		youtubeURL: getenv("YOUTUBE_URL"),
 		stateDir:   orDefault(getenv("STATE_DIR"), "/state"),
 		runDir:     orDefault(getenv("RUN_DIR"), defaultRunDir),
 		caFile:     orDefault(getenv("CA_FILE"), "/etc/ssl/certs/ca-certificates.crt"),
+		slateText:  defaultSlateText,
+	}
+	if v, ok := env("SLATE_TEXT"); ok { // set but empty: no text
+		c.slateText = strings.TrimSpace(v)
 	}
 	if c.rtspURL == "" {
 		return c, errors.New("RTSP_URL is not set")

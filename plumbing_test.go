@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,7 +62,12 @@ func TestDur(t *testing.T) {
 	}
 }
 
-func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+func env(m map[string]string) lookup {
+	return func(k string) (string, bool) {
+		v, ok := m[k]
+		return v, ok
+	}
+}
 
 func TestConfig(t *testing.T) {
 	c, err := loadConfig(env(map[string]string{"RTSP_URL": testRTSP, "YOUTUBE_URL": testYouTube}))
@@ -87,6 +94,69 @@ func TestConfig(t *testing.T) {
 	if c.tlsVerify || c.slateAfter != 0 {
 		t.Errorf("TLS_VERIFY=0 SLATE_AFTER=0: %+v", c)
 	}
+	if c.slateText != "Camera offline" {
+		t.Errorf("default SLATE_TEXT: %q", c.slateText)
+	}
+	for v, want := range map[string]string{"": "", " Offline\nsince noon \n": "Offline\nsince noon"} {
+		c, _ = loadConfig(env(map[string]string{"RTSP_URL": testRTSP, "YOUTUBE_URL": testYouTube, "SLATE_TEXT": v}))
+		if c.slateText != want {
+			t.Errorf("SLATE_TEXT=%q: %q, want %q", v, c.slateText, want)
+		}
+	}
+}
+
+func TestFilterValue(t *testing.T) {
+	for in, want := range map[string]string{
+		// ffmpeg-filters(1), "Notes on filtergraph escaping"
+		"this is a 'string': may contain one, or more, special characters": `this is a \\\'string\\\'\\: may contain one\, or more\, special characters`,
+		// checked against ffmpeg 8.1 as a drawtext textfile
+		"/w/odd dir:a,b'c[d];e/t.txt": `/w/odd dir\\:a\,b\\\'c\[d\]\;e/t.txt`,
+		"/dev/shm/rtsp2yt/slate.txt":  "/dev/shm/rtsp2yt/slate.txt",
+	} {
+		if got := filterValue(in); got != want {
+			t.Errorf("filterValue(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestTextFilter(t *testing.T) {
+	f := newFFmpeg(context.Background(), config{runDir: t.TempDir(), slateText: "Camera offline"})
+	vf, err := f.textFilter(1280, 720)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"drawtext=", "textfile=" + f.path("slate.txt") + ":", "expansion=none", "fontsize=72:",
+		"boxborderw=30|51:", "x=(w-text_w)/2:y=(h-text_h)/2"} {
+		if !strings.Contains(vf, s) {
+			t.Errorf("text filter lacks %q: %s", s, vf)
+		}
+	}
+	if b, _ := os.ReadFile(f.path("slate.txt")); string(b) != "Camera offline" {
+		t.Errorf("slate.txt: %q", b)
+	}
+	f.cfg.slateText = "short\n" + strings.Repeat("x", 60) // the longest line sets the size
+	if vf, _ = f.textFilter(1280, 720); !strings.Contains(vf, "fontsize=28:") {
+		t.Errorf("a 60-character line: %s", vf)
+	}
+	f.cfg.slateText = ""
+	if vf, err = f.textFilter(1280, 720); vf != "" || err != nil {
+		t.Errorf("no text: %q %v", vf, err)
+	}
+}
+
+func TestPNGSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "frame.png")
+	fh, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(fh, image.NewGray(image.Rect(0, 0, 64, 36))); err != nil {
+		t.Fatal(err)
+	}
+	fh.Close()
+	if w, h, err := pngSize(path); w != 64 || h != 36 || err != nil {
+		t.Errorf("pngSize = %d %d %v", w, h, err)
+	}
 }
 
 func TestArgs(t *testing.T) {
@@ -111,7 +181,7 @@ func TestArgs(t *testing.T) {
 
 func TestHealth(t *testing.T) {
 	dir := t.TempDir()
-	e := env(map[string]string{"RUN_DIR": dir})
+	e := env(map[string]string{"RUN_DIR": dir}).get
 	if health(e) == 0 {
 		t.Error("healthy without a heartbeat")
 	}
@@ -217,6 +287,53 @@ while :; do sleep 1; done
 	}
 	if e := <-f.exits; e.code != 137 {
 		t.Errorf("exit code %d, want 137 (killed)", e.code)
+	}
+}
+
+// The stand-in for the slate build: it logs its arguments to runDir/calls and makes its output, the last argument.
+const fakeBuild = `for a; do out=$a; done
+echo "$*" >>"$(dirname "$out")/calls"
+`
+
+func TestBuildSlate(t *testing.T) {
+	f := fakeFFmpeg(t, fakeBuild+`echo x >"$out"`)
+	f.cfg.slateText = "Camera offline"
+	if what, err := f.buildSlate(); what != "a black frame" || err != nil {
+		t.Fatalf("buildSlate = %q %v", what, err)
+	}
+	calls, _ := os.ReadFile(f.path("calls"))
+	if lines := splitLines(string(calls)); len(lines) != 2 || !strings.Contains(lines[0], "-vf drawtext=") ||
+		!strings.Contains(lines[0], "slate.mp4") || !strings.Contains(lines[1], "silence.m4a") {
+		t.Errorf("calls: %q", lines)
+	}
+}
+
+func TestBuildSlateWithoutTheText(t *testing.T) {
+	f := fakeFFmpeg(t, fakeBuild+`case "$*" in *drawtext*) echo "[Parsed_drawtext_0 @ 0x1] Cannot load the font" >&2; exit 1; esac
+echo x >"$out"`)
+	f.cfg.slateText = "Camera offline"
+	if what, err := f.buildSlate(); what != "a black frame" || err != nil {
+		t.Fatalf("buildSlate = %q %v", what, err)
+	}
+	calls, _ := os.ReadFile(f.path("calls"))
+	if lines := splitLines(string(calls)); len(lines) != 3 || !strings.Contains(lines[0], "drawtext") ||
+		strings.Contains(lines[1], "drawtext") || !strings.Contains(lines[1], "-vf format=yuv420p ") {
+		t.Errorf("calls: %q", lines)
+	}
+	if fileSize(f.path("slate.mp4")) == 0 {
+		t.Error("no slate")
+	}
+
+	// Nowhere to put the text: the slate goes without it.
+	f = fakeFFmpeg(t, fakeBuild+`echo x >"$out"`)
+	f.cfg.slateText = "Camera offline"
+	_ = os.Mkdir(f.path("slate.txt"), 0o755)
+	if what, err := f.buildSlate(); what != "a black frame" || err != nil {
+		t.Fatalf("buildSlate = %q %v", what, err)
+	}
+	calls, _ = os.ReadFile(f.path("calls"))
+	if lines := splitLines(string(calls)); len(lines) != 2 || strings.Contains(lines[0], "drawtext") {
+		t.Errorf("calls: %q", lines)
 	}
 }
 

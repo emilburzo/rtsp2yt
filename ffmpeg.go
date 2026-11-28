@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // ffmpeg is the machine's effects for real: ffmpeg runs, and files in the state and run directories.
@@ -295,9 +297,9 @@ func (f *ffmpeg) startBuild() {
 	}()
 }
 
-// buildSlate makes a 10.24 s clip of the newest frame: 256 video frames at 25 fps, and 10.24 s of AAC silence looped
-// beside it, each on its own so neither drifts. MP4, since -stream_loop needs to seek. Copy-looping them costs next
-// to no CPU. It's built once per frame.
+// buildSlate makes a 10.24 s clip of the newest frame, with the text on it: 256 video frames at 25 fps, and 10.24 s of
+// AAC silence looped beside it, each on its own so neither drifts. MP4, since -stream_loop needs to seek. Copy-looping
+// them costs next to no CPU. It's built once per frame.
 func (f *ffmpeg) buildSlate() (string, error) {
 	src := newestFrame(f.path("keyframe.h264"), f.statePath("frame.h264"))
 	id := "black"
@@ -313,6 +315,7 @@ func (f *ffmpeg) buildSlate() (string, error) {
 	const timeout = 2 * time.Minute
 	input := []string{"-f", "lavfi", "-i", "color=c=black:s=1280x720:r=25"}
 	what := "a black frame"
+	w, h := 1280, 720
 	if id != "black" {
 		if err := f.runFFmpeg(timeout, "-y", "-i", src, "-frames:v", "1", "-update", "1", f.path("frame.png")); err != nil {
 			f.log("slate: can't decode the saved frame, using black: " + err.Error())
@@ -320,15 +323,23 @@ func (f *ffmpeg) buildSlate() (string, error) {
 		} else {
 			input = []string{"-loop", "1", "-framerate", "25", "-i", f.path("frame.png")}
 			what = "the last frame"
+			if pw, ph, err := pngSize(f.path("frame.png")); err == nil {
+				w, h = pw, ph
+			}
 		}
 	}
 	defer os.Remove(f.path("frame.png"))
-	// Constant QP and no B-frames: every keyframe in the loop decodes to the same picture.
-	args := append([]string{"-y"}, input...)
-	args = append(args, "-frames:v", "256", "-vf", "format=yuv420p",
-		"-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-profile:v", "main", "-qp", "20", "-bf", "0",
-		"-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-f", "mp4", f.path("slate.mp4"))
-	if err := f.runFFmpeg(timeout, args...); err != nil {
+	// The text never costs the slate.
+	text, err := f.textFilter(w, h)
+	if err != nil {
+		f.log("slate: can't draw the text, so it goes without: " + err.Error())
+	}
+	err = f.encodeSlate(timeout, input, text)
+	if err != nil && text != "" && f.ctx.Err() == nil {
+		f.log("slate: can't draw the text, so it goes without: " + err.Error())
+		err = f.encodeSlate(timeout, input, "")
+	}
+	if err != nil {
 		return "", err
 	}
 	if fileSize(f.path("silence.m4a")) == 0 {
@@ -339,6 +350,75 @@ func (f *ffmpeg) buildSlate() (string, error) {
 	}
 	f.slateID, f.slateWhat = id, what
 	return what, nil
+}
+
+// encodeSlate encodes the slate's video, through filter if there's one. Constant QP and no B-frames: every keyframe in
+// the loop decodes to the same picture.
+func (f *ffmpeg) encodeSlate(timeout time.Duration, input []string, filter string) error {
+	vf := "format=yuv420p"
+	if filter != "" {
+		vf = filter + "," + vf
+	}
+	args := append([]string{"-y"}, input...)
+	args = append(args, "-frames:v", "256", "-vf", vf,
+		"-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-profile:v", "main", "-qp", "20", "-bf", "0",
+		"-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-f", "mp4", f.path("slate.mp4"))
+	return f.runFFmpeg(timeout, args...)
+}
+
+// slateFont is the image's. Without it, ffmpeg asks fontconfig for a sans font.
+const slateFont = "/usr/share/fonts/opensans/OpenSans-Bold.ttf"
+
+// textFilter draws the slate's text in the middle of a w×h picture, white in a translucent black box, sized to the
+// picture: a tenth of its height, smaller if the longest line wouldn't fit. The text goes through a file, so it needs
+// no escaping, and expansion=none draws it as it is.
+func (f *ffmpeg) textFilter(w, h int) (string, error) {
+	if f.cfg.slateText == "" {
+		return "", nil
+	}
+	if err := os.WriteFile(f.path("slate.txt"), []byte(f.cfg.slateText), 0o644); err != nil {
+		return "", err
+	}
+	longest := 1
+	for _, line := range strings.Split(f.cfg.slateText, "\n") {
+		longest = max(longest, utf8.RuneCountInString(line))
+	}
+	// Characters average ~0.6 of the size in width, so the longest line takes up to ~80% of the width.
+	size := max(1, min(h/10, w*8/(6*longest)))
+	opts := []string{}
+	if fileSize(slateFont) > 0 {
+		opts = append(opts, "fontfile="+filterValue(slateFont))
+	}
+	opts = append(opts, "textfile="+filterValue(f.path("slate.txt")), "expansion=none", "text_align=C",
+		"fontsize="+strconv.Itoa(size), "fontcolor=white", "box=1", "boxcolor=black@0.6",
+		fmt.Sprintf("boxborderw=%d|%d", h/24, h/14), "x=(w-text_w)/2", "y=(h-text_h)/2")
+	return "drawtext=" + strings.Join(opts, ":"), nil
+}
+
+// filterValue escapes an option value for a filtergraph: for the option (\ ' :), then for the graph (\ ' [ ] , ;).
+func filterValue(s string) string {
+	return escape(escape(s, `\':`), `\'[],;`)
+}
+
+func escape(s, special string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if strings.ContainsRune(special, r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func pngSize(path string) (int, int, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer fh.Close()
+	c, err := png.DecodeConfig(fh)
+	return c.Width, c.Height, err
 }
 
 func (f *ffmpeg) saveFrame() error {
