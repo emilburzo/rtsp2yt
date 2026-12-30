@@ -173,7 +173,11 @@ func TestArgs(t *testing.T) {
 		strings.Contains(slate, testRTSP) {
 		t.Errorf("slate args: %s", slate)
 	}
-	c.youtubeURL = "rtmp://example.net/live2/key"
+	c.tlsVerify = false
+	if relay := strings.Join(newFFmpeg(context.Background(), c).publisherArgs("relay"), " "); !strings.Contains(relay, "-tls_verify 0") {
+		t.Errorf("TLS_VERIFY=0: %s", relay)
+	}
+	c.tlsVerify, c.youtubeURL = true, "rtmp://example.net/live2/key"
 	if strings.Contains(strings.Join(newFFmpeg(context.Background(), c).publisherArgs("relay"), " "), "tls_verify") {
 		t.Error("TLS options for rtmp://")
 	}

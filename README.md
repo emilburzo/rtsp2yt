@@ -99,7 +99,7 @@ Then [`test/e2e.sh`](test/e2e.sh) runs against a fake camera and a fake YouTube 
 
 ## The image
 
-- Alpine Linux 3.24, Alpine's ffmpeg, Open Sans for the slate's text, tini, and one static Go binary built from Go's standard library alone. For `linux/amd64` and `linux/arm64`. Runs as uid 1000.
+- Alpine Linux 3.25, Alpine's ffmpeg, Open Sans for the slate's text, tini, and one static Go binary built from Go's standard library alone. For `linux/amd64` and `linux/arm64`. Runs as uid 1000.
 - Built and tested on every push to `main`. Tags: the build number (`:12`) and `latest`. Pin a build number.
 - Dependabot proposes new Alpine releases, and their PRs run the same test. To pick up Alpine's fixes without a commit, run the workflow by hand.
 

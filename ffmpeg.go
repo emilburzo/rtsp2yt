@@ -72,12 +72,16 @@ func (f *ffmpeg) rtspTimeoutUs() string {
 	return strconv.FormatInt(f.cfg.rtspTimeout.Microseconds(), 10)
 }
 
-// The YouTube output: certificate and hostname checks (ffmpeg makes none by default), and a timeout on the
-// connection's reads and writes.
+// The YouTube output: certificate and hostname checks (whether ffmpeg makes them by default depends on its version),
+// and a timeout on the connection's reads and writes.
 func (f *ffmpeg) youtubeArgs() []string {
 	var a []string
-	if f.cfg.tlsVerify && strings.HasPrefix(f.cfg.youtubeURL, "rtmps://") {
-		a = append(a, "-tls_verify", "1", "-ca_file", f.cfg.caFile, "-verifyhost", f.cfg.youtubeHost)
+	if strings.HasPrefix(f.cfg.youtubeURL, "rtmps://") {
+		if f.cfg.tlsVerify {
+			a = append(a, "-tls_verify", "1", "-ca_file", f.cfg.caFile, "-verifyhost", f.cfg.youtubeHost)
+		} else {
+			a = append(a, "-tls_verify", "0")
+		}
 	}
 	return append(a, "-rw_timeout", "20000000", "-f", "flv", "-flvflags", "no_duration_filesize", f.cfg.youtubeURL)
 }
@@ -93,7 +97,7 @@ func (f *ffmpeg) publisherArgs(kind string) []string {
 		return append(a, f.youtubeArgs()...)
 	}
 	a = append(a, "-err_detect", "ignore_err",
-		"-rtsp_transport", "tcp", "-timeout", f.rtspTimeoutUs(), "-fflags", "+genpts", "-thread_queue_size", "512",
+		"-rtsp_transport", "tcp", "-timeout", f.rtspTimeoutUs(), "-fflags", "+genpts",
 		"-probesize", "5000000", "-analyzeduration", "5000000", "-i", f.cfg.rtspURL,
 		"-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
 		"-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "64k", "-shortest")
